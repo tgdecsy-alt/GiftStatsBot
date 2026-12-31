@@ -4,41 +4,81 @@ import json
 import os
 import re
 import urllib.request
+import urllib.error
 from dataclasses import dataclass
 from pathlib import Path
 
 from stats import collect_stars, collect_gifts, nft_value, render_stars, render_gifts, to_nanos
 
 
+class StartupError(RuntimeError):
+    """A safe-to-print configuration or startup error."""
+
+
+class BotAPIError(RuntimeError):
+    """Safe diagnostic: never contains URLs, tokens or response text."""
+
+
 @dataclass(frozen=True, repr=False)
 class Config:
     token: str
-    owner: int
-    api_id: int
+    owner: int | None
+    api_id: int | None
     api_hash: str
     session: str
+    setup_errors: tuple[str, ...] = ()
 
     @classmethod
     def load(cls):
-        # Env variables have priority. Optional local file is never committed.
+        # Environment variables override any optional private local file.
         local = {}
         file = Path(__file__).with_name("secrets.json")
         if file.exists():
-            local = json.loads(file.read_text(encoding="utf-8"))
-        def get(key):
-            val = os.environ.get(key) or local.get(key)
-            if not val:
-                raise ValueError(f"Missing setting: {key}")
-            return str(val)
-        token = get("BOT_TOKEN")
+            try:
+                local = json.loads(file.read_text(encoding="utf-8"))
+                if not isinstance(local, dict):
+                    raise ValueError()
+            except (OSError, ValueError):
+                raise StartupError("Invalid private secrets.json") from None
+
+        def get(*keys):
+            for key in keys:
+                value = os.environ.get(key)
+                if value and value.strip():
+                    return value.strip()
+            for key in keys:
+                value = local.get(key)
+                if value and str(value).strip():
+                    return str(value).strip()
+            return ""
+
+        token = get("TELEGRAM_BOT_TOKEN", "BOT_TOKEN")
+        if not token:
+            raise StartupError("Missing TELEGRAM_BOT_TOKEN (or BOT_TOKEN)")
+        if not re.fullmatch(r"\d+:[\w-]+", token):
+            raise StartupError("Invalid bot token format")
+
+        errors = []
+        def positive_int(key):
+            value = get(key)
+            try:
+                number = int(value)
+                if number > 0:
+                    return number
+            except ValueError:
+                pass
+            errors.append(key)
+            return None
+
+        owner = positive_int("OWNER_ID")
+        api_id = positive_int("API_ID")
         api_hash = get("API_HASH")
-        if not re.fullmatch(r"\d+:[\w-]+", token) or not re.fullmatch(r"[a-fA-F0-9]{32}", api_hash):
-            raise ValueError("Invalid BOT_TOKEN or API_HASH")
-        owner, api_id = int(get("OWNER_ID")), int(get("API_ID"))
-        session = get("TELETHON_SESSION").strip()
-        if owner <= 0 or api_id <= 0:
-            raise ValueError("OWNER_ID and API_ID must be positive")
-        return cls(token, owner, api_id, api_hash, session)
+        if not re.fullmatch(r"[a-fA-F0-9]{32}", api_hash):
+            errors.append("API_HASH")
+        session = get("TELETHON_SESSION")
+        if not session:
+            errors.append("TELETHON_SESSION")
+        return cls(token, owner, api_id, api_hash, session, tuple(errors))
 
 
 class BotAPI:
@@ -52,11 +92,18 @@ class BotAPI:
             with urllib.request.urlopen(req, timeout=45) as response:
                 data = json.load(response)
             if not data.get("ok"):
-                raise RuntimeError("Bot API error")
+                raise BotAPIError(f"{method}: Telegram API rejected request")
             return data["result"]
-        except Exception:
+        except BotAPIError:
+            raise
+        except urllib.error.HTTPError as error:
+            code = error.code
+            hint = {401: "invalid bot token", 403: "forbidden", 409: "another poller or webhook", 429: "rate limited"}.get(code, "HTTP error")
+            raise BotAPIError(f"{method}: HTTP {code} ({hint})") from None
+        except Exception as error:
             # URL contains the bot token; never print raw network exceptions.
-            raise RuntimeError(f"Bot API request failed: {method}") from None
+            kind = type(error).__name__
+            raise BotAPIError(f"{method}: {kind}") from None
 
     async def call(self, method, **params):
         return await asyncio.to_thread(self.sync, method, params)
@@ -122,18 +169,23 @@ async def get_stats(config, stars_only=False):
 
 
 async def run(config):
+    print("Startup: checking Bot API token (value hidden)...", flush=True)
     bot = BotAPI(config.token)
     await bot.call("getMe")
+    print("Startup: Bot API authentication OK", flush=True)
     webhook = await bot.call("getWebhookInfo")
     if webhook.get("url"):
-        print("Bot API webhook is active. Use a dedicated polling bot; see README.", flush=True)
-        return
+        raise StartupError("Webhook active: disable it or use a dedicated polling bot")
     await bot.call("setMyCommands", commands=[
         {"command": "start", "description": "Меню"},
         {"command": "giftstat", "description": "Подарки и звёзды"},
         {"command": "stars", "description": "Только история звёзд"},
     ])
-    print("GiftStatsBot started.", flush=True)
+    if config.setup_errors:
+        print("Setup needed (missing/invalid): " + ", ".join(config.setup_errors), flush=True)
+    else:
+        print("Personal account settings present; MTProto will be checked on command.", flush=True)
+    print("GiftStatsBot started; waiting for polling updates.", flush=True)
     offset = 0
     # One owner, one process, one request at a time.
     while True:
@@ -144,10 +196,21 @@ async def run(config):
                 msg = update.get("message", {})
                 chat = msg.get("chat", {})
                 sender = msg.get("from", {})
-                if chat.get("type") != "private" or chat.get("id") != config.owner or sender.get("id") != config.owner:
+                if chat.get("type") != "private" or chat.get("id") != sender.get("id"):
+                    continue
+                if config.owner is not None and sender.get("id") != config.owner:
                     continue
                 text = (msg.get("text") or "").strip()
                 command = text.split(maxsplit=1)[0].split("@")[0].lower() if text else ""
+                if config.setup_errors:
+                    if command in ("/start", "/giftstat", "/stars") or text in ("🎁 Статистика", "⭐ Звезды"):
+                        # Until an owner is configured, reveal only the caller's own ID.
+                        if config.owner is None:
+                            reply = f"⚙️ Владелец ещё не настроен. Твой Telegram ID: {sender['id']}. Добавь его как OWNER_ID в настройках хостинга."
+                        else:
+                            reply = "⚙️ Не заполнены или неверны переменные: " + ", ".join(config.setup_errors) + ". Добавь их в панели хостинга и перезапусти."
+                        await bot.call("sendMessage", chat_id=chat["id"], text=reply)
+                    continue
                 if command == "/start":
                     await bot.call("sendMessage", chat_id=config.owner,
                         text="GiftStats — личная статистика. Выбери раздел.", reply_markup=KEYBOARD)
@@ -161,15 +224,18 @@ async def run(config):
                     await bot.call("editMessageText", chat_id=config.owner,
                                    message_id=pending["message_id"], text=answer)
         except Exception as e:
-            print(f"Polling failed: {type(e).__name__}; retry in 10 seconds.", flush=True)
+            detail = str(e) if isinstance(e, BotAPIError) else type(e).__name__
+            print(f"Polling failed: {detail}; retry in 10 seconds.", flush=True)
             await asyncio.sleep(10)
 
 
 if __name__ == "__main__":
+    print("GiftStatsBot v0.1.1: loading configuration", flush=True)
     try:
         asyncio.run(run(Config.load()))
     except KeyboardInterrupt:
         pass
     except Exception as error:
-        print(f"Startup failed: {type(error).__name__}. Check required settings, token and network.", flush=True)
+        detail = str(error) if isinstance(error, (StartupError, BotAPIError)) else type(error).__name__
+        print(f"Startup failed: {detail}", flush=True)
         raise SystemExit(1)
