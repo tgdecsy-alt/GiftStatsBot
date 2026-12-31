@@ -113,14 +113,50 @@ KEYBOARD = {"keyboard": [[{"text": "🎁 Статистика"}, {"text": "⭐ �
             "resize_keyboard": True, "is_persistent": True}
 
 
-async def get_stats(config, stars_only=False):
-    from telethon import TelegramClient
-    from telethon.sessions import StringSession
+async def read_stats(client, me, stars_only=False):
+    """Read statistics from an already authorized personal account."""
     from telethon.tl.types import InputPeerSelf
     from telethon.tl.functions.payments import (
         GetStarsTransactionsRequest, GetStarsStatusRequest,
         GetSavedStarGiftsRequest, GetUniqueStarGiftValueInfoRequest,
     )
+    peer = InputPeerSelf()
+
+    async def stars_request(offset):
+        return await client(GetStarsTransactionsRequest(peer=peer, offset=offset, limit=100))
+    try:
+        stars = await asyncio.wait_for(collect_stars(stars_request), 180)
+        try:
+            current = await asyncio.wait_for(client(GetStarsStatusRequest(peer=peer)), 20)
+            stars.balance = to_nanos(current.balance)
+        except Exception:
+            pass  # The initial transaction response also contains a balance.
+        stars_text = render_stars(stars)
+    except Exception:
+        stars_text = "⚠️ Не удалось дочитать историю звёзд. Неполные суммы не выдаются."
+    if stars_only:
+        return stars_text
+
+    name = me.username or me.first_name or str(me.id)
+    async def gifts_request(offset):
+        return await client(GetSavedStarGiftsRequest(peer=peer, offset=offset, limit=100))
+    try:
+        gifts, slugs = await asyncio.wait_for(collect_gifts(gifts_request), 120)
+        async def value_request(slug):
+            return await asyncio.wait_for(client(GetUniqueStarGiftValueInfoRequest(slug=slug)), 15)
+        try:
+            value = await asyncio.wait_for(nft_value(slugs, value_request), 60)
+        except asyncio.TimeoutError:
+            value = "не удалось оценить за отведённое время"
+        gift_text = render_gifts(name, gifts, value)
+    except Exception:
+        gift_text = "⚠️ Не удалось получить полный список подарков."
+    return gift_text + "\n\n" + stars_text
+
+
+async def get_stats(config, stars_only=False):
+    from telethon import TelegramClient
+    from telethon.sessions import StringSession
     # Only Telegram read RPCs below. No sending messages as the user.
     client = TelegramClient(StringSession(config.session), config.api_id, config.api_hash,
         receive_updates=False, connection_retries=2, request_retries=2,
@@ -132,38 +168,7 @@ async def get_stats(config, stars_only=False):
         me = await client.get_me()
         if not me or me.id != config.owner or getattr(me, "bot", False):
             return "❌ Сессия должна принадлежать личному аккаунту с OWNER_ID."
-        peer = InputPeerSelf()
-
-        async def stars_request(offset):
-            return await client(GetStarsTransactionsRequest(peer=peer, offset=offset, limit=100))
-        try:
-            stars = await asyncio.wait_for(collect_stars(stars_request), 180)
-            try:
-                current = await asyncio.wait_for(client(GetStarsStatusRequest(peer=peer)), 20)
-                stars.balance = to_nanos(current.balance)
-            except Exception:
-                pass  # The initial transaction response also contains a balance.
-            stars_text = render_stars(stars)
-        except Exception:
-            stars_text = "⚠️ Не удалось дочитать историю звёзд. Неполные суммы не выдаются."
-        if stars_only:
-            return stars_text
-
-        name = me.username or me.first_name or str(me.id)
-        async def gifts_request(offset):
-            return await client(GetSavedStarGiftsRequest(peer=peer, offset=offset, limit=100))
-        try:
-            gifts, slugs = await asyncio.wait_for(collect_gifts(gifts_request), 120)
-            async def value_request(slug):
-                return await asyncio.wait_for(client(GetUniqueStarGiftValueInfoRequest(slug=slug)), 15)
-            try:
-                value = await asyncio.wait_for(nft_value(slugs, value_request), 60)
-            except asyncio.TimeoutError:
-                value = "не удалось оценить за отведённое время"
-            gift_text = render_gifts(name, gifts, value)
-        except Exception:
-            gift_text = "⚠️ Не удалось получить полный список подарков."
-        return gift_text + "\n\n" + stars_text
+        return await read_stats(client, me, stars_only)
     finally:
         await client.disconnect()
 
